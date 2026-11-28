@@ -34,6 +34,18 @@ def _syn_acc(v, smooth_n=4):
              for i in range(0, v.shape[0] - smooth_n * 2)])
     return acc
 
+def _extract_amass_pose(pose):
+    """Select 24 SMPL joints from SMPL-H poses and align root with DIP."""
+    pose[:, 23] = pose[:, 37]     # right hand
+    pose = pose[:, :24].clone()   # only use body + right and left fingers
+
+    # align AMASS global frame with DIP
+    amass_rot = torch.tensor([[[1, 0, 0], [0, 0, 1], [0, -1, 0.]]])
+    pose[:, 0] = math.rotation_matrix_to_axis_angle(
+        amass_rot.matmul(math.axis_angle_to_rotation_matrix(pose[:, 0])))
+    return pose
+
+
 def process_amass():
     def _foot_ground_probs(joint):
         """Compute foot-ground contact probabilities."""
@@ -84,15 +96,10 @@ def process_amass():
         tran = torch.tensor(np.asarray(data_trans, np.float32))
         pose = torch.tensor(np.asarray(data_pose, np.float32)).view(-1, 52, 3)
 
-        # include the left and right index fingers in the pose
-        pose[:, 23] = pose[:, 37]     # right hand 
-        pose = pose[:, :24].clone()   # only use body + right and left fingers
-
-        # align AMASS global frame with DIP
+        # include left/right index fingers and align AMASS global frame with DIP
+        pose = _extract_amass_pose(pose)
         amass_rot = torch.tensor([[[1, 0, 0], [0, 0, 1], [0, -1, 0.]]])
         tran = amass_rot.matmul(tran.unsqueeze(-1)).view_as(tran)
-        pose[:, 0] = math.rotation_matrix_to_axis_angle(
-            amass_rot.matmul(math.axis_angle_to_rotation_matrix(pose[:, 0])))
 
         print("Synthesizing IMU accelerations and orientations")
         b = 0
@@ -132,43 +139,45 @@ def process_totalcapture():
 
     inches_to_meters = 0.0254
     pos_file = 'gt_skel_gbl_pos.txt'
-    ori_file = 'gt_skel_gbl_ori.txt'
 
     subjects = ['S1', 'S2', 'S3', 'S4', 'S5']
-
-    # Load poses from processed AMASS dataset
-    amass_tc = torch.load(os.path.join(paths.processed_datasets, "AMASS", "TotalCapture", "pose.pt"))
-    tc_poses = {pose.shape[0]: pose for pose in amass_tc}
+    step = max(1, round(60 / TARGET_FPS))
 
     processed, failed_to_process = [], []
     accs, oris, poses, trans = [], [], [], []
     for file in sorted(os.listdir(paths.calibrated_totalcapture)):
-        if not file.endswith(".pkl") or ('s5' in file and 'acting3' in file) or not any(file.startswith(s.lower()) for s in subjects):
+        if (
+            not file.endswith(".pkl")
+            or ('s5' in file and 'acting3' in file)
+            or not any(file.startswith(s.lower()) for s in subjects)
+        ):
             continue
 
-        data = pickle.load(open(os.path.join(paths.calibrated_totalcapture, file), 'rb'), encoding='latin1')
+        with open(os.path.join(paths.calibrated_totalcapture, file), 'rb') as f:
+            data = pickle.load(f, encoding='latin1')
         ori = torch.from_numpy(data['ori']).float()
         acc = torch.from_numpy(data['acc']).float()
 
         # Load pose data from AMASS
-        try: 
-            name_split = file.split("_")
-            subject, activity = name_split[0], name_split[1].split(".")[0]
-            pose_npz = np.load(os.path.join(paths.raw_amass, "TotalCapture", subject, f"{activity}_poses.npz"))
+        name_split = file.split("_")
+        subject, activity = name_split[0], name_split[1].split(".")[0]
+        try:
+            tc_amass_dir = os.path.join(paths.raw_amass, "TotalCapture")
+            upper_dir = os.path.join(tc_amass_dir, subject.upper())
+            subject_dir = subject.upper() if os.path.isdir(upper_dir) else subject
+            npz_path = os.path.join(tc_amass_dir, subject_dir, f"{activity}_poses.npz")
+            pose_npz = np.load(npz_path)
             pose = torch.from_numpy(pose_npz['poses']).float().view(-1, 52, 3)
-        except:
+        except Exception:
             failed_to_process.append(f"{subject}_{activity}")
             print(f"Failed to Process: {file}")
             continue
 
-        pose = tc_poses[pose.shape[0]]
-    
-        # acc/ori and gt pose do not match in the dataset
-        if acc.shape[0] < pose.shape[0]:
-            pose = pose[:acc.shape[0]]
-        elif acc.shape[0] > pose.shape[0]:
-            acc = acc[:pose.shape[0]]
-            ori = ori[:pose.shape[0]]
+        # align acc/ori and gt pose lengths, then downsample 60 Hz -> TARGET_FPS
+        n_frames = min(acc.shape[0], ori.shape[0], pose.shape[0])
+        acc = acc[:n_frames:step].contiguous()
+        ori = ori[:n_frames:step].contiguous()
+        pose = _extract_amass_pose(pose[:n_frames:step].contiguous())
 
         # convert axis-angle to rotation matrix
         pose = math.axis_angle_to_rotation_matrix(pose).view(-1, 24, 3, 3)
@@ -179,22 +188,38 @@ def process_totalcapture():
         poses.append(pose)  # N, 24, 3, 3
 
         processed.append(file)
-    
-    for subject_name in subjects:
-        for motion_name in sorted(os.listdir(os.path.join(paths.raw_totalcapture_official, subject_name))):
-            if (subject_name == 'S5' and motion_name == 'acting3') or motion_name.startswith(".") or (f"{subject_name.lower()}_{motion_name}" in failed_to_process):
-                continue   # no SMPL poses
 
-            f = open(os.path.join(paths.raw_totalcapture_official, subject_name, motion_name, pos_file))
-            line = f.readline().split('\t')
-            index = torch.tensor([line.index(_) for _ in ['LeftFoot', 'RightFoot', 'Spine']])
-            pos = []
-            while line:
-                line = f.readline()
-                pos.append(torch.tensor([[float(_) for _ in p.split(' ')] for p in line.split('\t')[:-1]]))
+    processed_set = set(processed)
+    for subject_name in subjects:
+        subject_dir = os.path.join(paths.raw_totalcapture_official, subject_name)
+        if not os.path.isdir(subject_dir):
+            continue
+        for motion_name in sorted(os.listdir(subject_dir)):
+            pkl_name = f"{subject_name.lower()}_{motion_name}.pkl"
+            if (
+                (subject_name == 'S5' and motion_name == 'acting3')
+                or motion_name.startswith(".")
+                or pkl_name not in processed_set
+                or (f"{subject_name.lower()}_{motion_name}" in failed_to_process)
+            ):
+                continue   # no SMPL poses or calibrated IMU data
+
+            with open(os.path.join(subject_dir, motion_name, pos_file)) as f:
+                line = f.readline().split('\t')
+                joints = ['LeftFoot', 'RightFoot', 'Spine']
+                index = torch.tensor([line.index(j) for j in joints])
+                pos = []
+                while line:
+                    line = f.readline()
+                    rows = [
+                        [float(v) for v in p.split(' ')]
+                        for p in line.split('\t')[:-1]
+                    ]
+                    pos.append(torch.tensor(rows))
             pos = torch.stack(pos[:-1])[:, index] * inches_to_meters
             pos[:, :, 0].neg_()
             pos[:, :, 2].neg_()
+            pos = pos[::step]
             trans.append(pos[:, 2] - pos[:1, 2])   # N, 3
 
     # match trans with poses
@@ -221,7 +246,7 @@ def process_totalcapture():
     }
     data_path = paths.eval_dir / "totalcapture.pt"
     torch.save(data, data_path)
-    print("Preprocessed TotalCapture dataset is saved at:", paths.processed_totalcapture)
+    print("Preprocessed TotalCapture dataset is saved at:", data_path)
 
 
 def process_dipimu(split="test"):

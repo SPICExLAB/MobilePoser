@@ -30,7 +30,7 @@ pip install -e .
 ### Download Training Data
 1. Register and download the AMASS dataset from [here](https://amass.is.tue.mpg.de/). We use 'SMPLH+G' for each dataset. 
 2. Register and download the DIP-IMU dataset from [here](https://dip.is.tuebingen.mpg.de/). Download the raw (unormalized) data.
-3. Request access to the TotalCapture dataset [here](https://cvssp.org/data/totalcapture/). Download Vicon Groundtruth in the raw folder, and IMU data in the IMU folder. 
+3. Request access to the TotalCapture dataset [here](https://cvssp.org/data/totalcapture/) for Vicon Groundtruth in the `raw` folder, and download the calibrated IMU data (`ORIGINAL TotalCapture DATA W/ CORRESPONDING REFERENCE SMPL Poses`) from the [DIP-IMU page](https://dip.is.tuebingen.mpg.de/) for the `IMU` folder. 
 4. Download the IMUPoser dataset from [here](https://github.com/FIGLAB/IMUPoser).
 
 Once downloaded, your directory might appear as follows:
@@ -73,9 +73,11 @@ In `config.py`:
 - Set `paths.raw_amass` to the directory containing the AMASS dataset.
 - Set `paths.raw_dip` to the directory containing the DIP dataset.
 - Set `paths.raw_imuposer` to the directory containing the IMUPoser dataset.
+- Set `paths.raw_totalcapture_official` to the directory containing the official TotalCapture Vicon groundtruth (`raw`).
+- Set `paths.calibrated_totalcapture` to the directory containing the TotalCapture calibrated IMU files (`IMU`).
   
 The script `process.py` drives the dataset pre-processing. This script takes the following parameters:
-1. `--dataset`: Dataset to pre-process (`amass`, `dip`, `imuposer`). Defaults to `amass`.
+1. `--dataset`: Dataset to pre-process (`amass`, `dip`, `imuposer`, `totalcapture`). Defaults to `amass`.
 
 As an example, the following command will pre-process the DIP dataset. 
 ```
